@@ -1,0 +1,1 @@
+Package { name: "fleet", ffi: Ffi { symbols: ["fleet_*"], linux: Link { c_sources: ["linux.c"] } } }

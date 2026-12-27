@@ -1,0 +1,98 @@
+namespace fleet
+
+extern service Host {
+	fn init() -> u64 = "fleet_init";
+	fn warm() -> i32 = "fleet_warm";
+	fn ttl() -> u64 = "fleet_ttl";
+	fn clock() -> u64 = "fleet_clock";
+	fn request(wait: i32) -> i32 = "fleet_request";
+	fn matches(i: u64) -> i32 = "fleet_matches";
+	fn reply(fd: i32, code: i32, i: u64) -> i32 = "fleet_reply";
+	fn launch(i: u64) -> i32 = "fleet_launch";
+	fn probe(i: u64) -> i32 = "fleet_probe";
+	fn stop(i: u64) = "fleet_stop";
+}
+
+pub const FREE: i32 = 0
+pub const BOOTING: i32 = -1
+pub const READY: i32 = -2
+pub const LEASED: i32 = -3
+
+// Positive state holds the pending client's descriptor.
+pub fn main() { provide { Host, std.mem.Arena } { run() } }
+
+pub fn run() needs { Host, std.mem.Arena } {
+	let n = Host.init()
+	let state: [i32] = std.slice.new(n, FREE)
+	let until_ms: [u64] = std.slice.new(n, 0)
+	let retry: [u64] = std.slice.new(n, 0)
+	let delay: i32 = 0
+	loop {
+		let op = Host.request(delay)
+		if op < 0 { break }
+		let now = Host.clock()
+		delay = 50
+		let available = n
+		let found = n
+		let idle: u64 = 0
+		for i in 0..n {
+			let s = state[i]
+			if s != FREE {
+				let p = Host.probe(i)
+				if p < 0 || now >= until_ms[i] {
+					if s > 0 { Host.reply(s, 502, i); () }
+					Host.stop(i)
+					state[i] = FREE
+					if s == BOOTING { retry[i] = now + 2000 }
+				} else if p > 0 && s == BOOTING {
+					state[i] = READY
+					until_ms[i] = now + 300000
+				} else if p > 0 && s > 0 {
+					if Host.reply(s, 201, i) == 1 {
+						state[i] = LEASED
+						until_ms[i] = now + Host.ttl()
+					} else {
+						Host.stop(i)
+						state[i] = FREE
+					}
+				}
+			}
+			if state[i] == FREE && Host.warm() == 1 && now >= retry[i] {
+				if Host.launch(i) == 1 {
+					state[i] = BOOTING
+					until_ms[i] = now + 10000
+				} else { retry[i] = now + 2000 }
+			}
+			if state[i] == BOOTING || state[i] > 0 { delay = 2 }
+			if state[i] == READY {
+				idle += 1
+				available = i
+			} else if available == n && (state[i] == FREE || state[i] == BOOTING) {
+				available = i
+			}
+			if state[i] == LEASED && Host.matches(i) == 1 { found = i }
+		}
+		if op == 1 {
+			if available == n { Host.reply(0, 429, 0); () }
+			else if state[available] == FREE && Host.launch(available) != 1 { Host.reply(0, 502, 0); () }
+			else {
+				state[available] = Host.reply(0, 0, 0)
+				until_ms[available] = now + 10000
+				delay = 0
+			}
+		} else if op == 2 {
+			if found == n { Host.reply(0, 404, 0); () }
+			else {
+				Host.stop(found)
+				state[found] = FREE
+				Host.reply(0, 204, 0);
+				delay = 0
+			}
+		} else if op == 3 { Host.reply(0, 200, idle); () }
+		else if op > 3 { Host.reply(0, 400, 0); () }
+	}
+	for i in 0..n {
+		if state[i] > 0 { Host.reply(state[i], 503, i); () }
+		if state[i] != FREE { Host.stop(i) }
+	}
+}
