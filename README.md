@@ -1,6 +1,6 @@
 # Blood Browser Server
 
-A local Chromium session server for Linux. Our goal is to build the fastest self-hosted browser infrastructure. [Measured results](BENCHMARK.md) cover one host and two launcher-based alternatives.
+A local Chromium session server for Linux. Our goal is to build the fastest self-hosted browser infrastructure. [Warm trials](WARM.md) compare the new readiness check with the [original baseline](BENCHMARK.md) and two launchers.
 
 Each lease gets a new Chromium process group, private temporary home and profile, and a direct loopback CDP WebSocket. A bounded, optional warm pool moves startup ahead of requests. Every browser is discarded after one lease.
 
@@ -26,11 +26,13 @@ node client.mjs
 
 ## Container quickstart
 
-Build the native binary as above, then run the client in the same network namespace. No port publishing is required. This example is offline. On hosts that deny unprivileged user namespaces, the explicit sandbox override below is suitable **only for the trusted, offline demo**. Omit it wherever the Chromium sandbox works.
+Build the native binary as above, then run the client in the same network namespace. No port publishing is required. This example is offline. The image runs as pwuser with Chrome sandboxing enabled. Our Docker default seccomp profile denied user namespace creation and Chrome reported no usable sandbox. The pinned [Playwright profile](https://github.com/microsoft/playwright/blob/08ed21cb8b9bf5257839baf867acffcb5a1e2ad4/utils/docker/seccomp_profile.json) allows clone, setns and unshare. Check your host policy before using it. If the kernel or an outer container denies user namespaces, use a host with namespace support. No privileged mode or sandbox override is required on a compatible host.
 
 ```sh
 docker build -t blood-fleet .
-docker run -d --rm --name fleet-demo --network none -e UNSANDBOXED=1 blood-fleet
+curl -fsSL https://raw.githubusercontent.com/microsoft/playwright/08ed21cb8b9bf5257839baf867acffcb5a1e2ad4/utils/docker/seccomp_profile.json -o seccomp.json
+echo 'cc3e61cabda6bbc1e53e54d27ba4d55a9d3be829b6dd1a596f4a7b31b1cc7849  seccomp.json' | sha256sum -c -
+docker run -d --rm --name fleet-demo --network none --security-opt seccomp=seccomp.json blood-fleet
 docker exec fleet-demo node --input-type=module -e '
 const api = "http://127.0.0.1:9333/sessions"
 const headers = {"X-Fleet":"1"}
@@ -77,7 +79,7 @@ Use DELETE in a finally block. CDP disconnect alone leaves the lease alive until
 
 For trusted local clients only. The custom header and Origin check discourage web requests. There is no user authentication, TLS, network isolation, resource quota per browser, or defense against another local process. Chrome has the server user's filesystem and network access. Never expose the control or CDP ports, run untrusted workloads or share a host between tenants on this basis.
 
-Readiness checks the endpoint file and process status. A hung browser can survive until TTL. Cleanup runs synchronously, so slow filesystems can delay other requests. SIGINT and SIGTERM trigger teardown. A hard server kill or host failure can leave profiles or descendants behind. Use a disposable container for stronger cleanup.
+Cold readiness checks the endpoint file and process status. Warm mode additionally waits for Chrome to report a page with title and URL both about:blank. The C adapter uses a private socket pair as the CDP pipe, stops target discovery after that event and keeps the pipe open until cleanup. It matches compact Chrome JSON in NUL-delimited frames of at most 4096 bytes. Incompatible Chrome builds or a missing event can cause a startup failure. Readiness is a startup signal, not a continuous health check. A hung browser can survive until TTL. Cleanup runs synchronously, so slow filesystems can delay other requests. SIGINT and SIGTERM trigger teardown. A hard server kill or host failure can leave profiles or descendants behind. Use a disposable container for stronger cleanup.
 
 ## Verify
 
@@ -87,3 +89,13 @@ CHROME=/absolute/path/to/chrome node test.mjs
 ```
 
 The test uses port 19333 by default and starts a separate two-slot server. It checks browser-origin rejection, parallel cookie isolation, overload, deletion, fresh replacement, a real Browser.crash, sibling survival, expiry, reaping, profile removal and SIGTERM. Set EXTERNAL=1 only for a disposable already-running test server with LIMIT=2, TTL=4 and WARM=0. External mode skips process and disk inspection and shutdown.
+
+For the warm sandbox test, start a disposable server with WARM=1 and LIMIT=2 and run `node warm.mjs` against its port (default 9333). This checks chrome://sandbox for both namespace and seccomp-BPF sandboxing, crashes a browser, verifies refill and checks cookie isolation. With the profile downloaded above and npm ci completed, the offline version is
+
+```sh
+docker run -d --rm --name fleet-warm --network none --security-opt seccomp=seccomp.json -e WARM=1 blood-fleet
+docker cp node_modules fleet-warm:/tmp/
+docker cp warm.mjs fleet-warm:/tmp/
+docker exec fleet-warm node /tmp/warm.mjs
+docker stop fleet-warm
+```

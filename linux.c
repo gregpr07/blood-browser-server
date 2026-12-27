@@ -18,6 +18,9 @@
 #define MAX 16
 typedef struct {
 	pid_t pid;
+	int pipe, loaded;
+	size_t used;
+	char event[4096];
 	char dir[64], id[33], ws[192];
 } Browser;
 static Browser browsers[MAX];
@@ -198,6 +201,12 @@ int fleet_launch(uint64_t i) {
 	snprintf(profile, sizeof profile, "--user-data-dir=%s", b->dir);
 	b->ws[0] = 0;
 	pid_t parent = getpid();
+	int pair[2];
+	b->pipe = -1;
+	if (warm && socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair)) {
+		rmdir(b->dir);
+		return 0;
+	}
 	b->pid = fork();
 	if (!b->pid) {
 		if (setsid() < 0 || prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent)
@@ -205,14 +214,50 @@ int fleet_launch(uint64_t i) {
 		int null = open("/dev/null", O_RDWR);
 		for (int j = 0; j < 3; j++)
 			dup2(null, j);
-		close_range(3, ~0U, 0);
+		if (warm) {
+			if (dup2(pair[1], 3) < 0 || dup2(3, 4) < 0)
+				_exit(1);
+			close_range(5, ~0U, 0);
+		} else {
+			close_range(3, ~0U, 0);
+		}
 		if (clearenv() || setenv("HOME", b->dir, 1) || setenv("PATH", "/usr/bin:/bin", 1))
 			_exit(1);
-		execl(chrome, chrome, profile, "--headless", "--remote-debugging-port=0", "--no-first-run",
-			  "--no-default-browser-check", "--disable-background-networking", "--disable-component-update",
-			  "--disable-sync", "--disable-extensions", "--disable-dev-shm-usage", "--disable-gpu",
-			  "about:blank", unsafe ? "--no-sandbox" : NULL, NULL);
+		char *argv[20] = {chrome,
+						  profile,
+						  "--headless",
+						  "--remote-debugging-port=0",
+						  "--no-first-run",
+						  "--no-default-browser-check",
+						  "--disable-background-networking",
+						  "--disable-component-update",
+						  "--disable-sync",
+						  "--disable-extensions",
+						  "--disable-dev-shm-usage",
+						  "--disable-gpu",
+						  "about:blank"};
+		int argc = 0;
+		while (argv[argc])
+			argc++;
+		if (warm)
+			argv[argc++] = "--remote-debugging-pipe";
+		if (unsafe)
+			argv[argc++] = "--no-sandbox";
+		execv(chrome, argv);
 		_exit(127);
+	}
+	if (warm) {
+		close(pair[1]);
+		if (b->pid < 0)
+			close(pair[0]);
+		else {
+			b->pipe = pair[0];
+			b->used = 0;
+			b->loaded = 0;
+			static const char discover[] =
+				"{\"id\":1,\"method\":\"Target.setDiscoverTargets\",\"params\":{\"discover\":true}}";
+			send(b->pipe, discover, sizeof discover, MSG_DONTWAIT);
+		}
 	}
 	if (b->pid < 0) {
 		rmdir(b->dir);
@@ -220,11 +265,40 @@ int fleet_launch(uint64_t i) {
 	}
 	return 1;
 }
+// Chrome frames pipe events with NUL. Only inspect the initial trusted blank page.
+// Keep the pipe open for Chrome's lifetime, without subscribing during the lease.
+static int blank_loaded(Browser *b) {
+
+	ssize_t n = recv(b->pipe, b->event + b->used, sizeof b->event - b->used, MSG_DONTWAIT);
+	if (n < 0)
+		return 0;
+	if (!n)
+		return -1;
+	b->used += n;
+	char *end;
+	while ((end = memchr(b->event, 0, b->used))) {
+		if (strstr(b->event, "\"type\":\"page\"") && strstr(b->event, "\"title\":\"about:blank\"") &&
+			strstr(b->event, "\"url\":\"about:blank\"")) {
+			static const char stop[] =
+				"{\"id\":2,\"method\":\"Target.setDiscoverTargets\",\"params\":{\"discover\":false}}";
+			return send(b->pipe, stop, sizeof stop, MSG_DONTWAIT) == sizeof stop ? 1 : -1;
+		}
+		b->used -= end - b->event + 1;
+		memmove(b->event, end + 1, b->used);
+	}
+	return 0;
+}
 int fleet_probe(uint64_t i) {
 	Browser *b = &browsers[i];
 	siginfo_t info = {0};
 	if (waitid(P_PID, b->pid, &info, WEXITED | WNOHANG | WNOWAIT) || info.si_pid)
 		return -1;
+	if (b->pipe >= 0 && !b->loaded) {
+		int result = blank_loaded(b);
+		if (result <= 0)
+			return result;
+		b->loaded = 1;
+	}
 	if (b->ws[0])
 		return 1;
 	char path[128], suffix[64];
@@ -235,13 +309,17 @@ int fleet_probe(uint64_t i) {
 	int port;
 	int ok = fscanf(f, "%5d /devtools/browser/%36[0-9a-f-]", &port, suffix) == 2 && strlen(suffix) == 36;
 	fclose(f);
-	if (ok)
+	if (ok) {
+
 		snprintf(b->ws, sizeof b->ws, "ws://127.0.0.1:%d/devtools/browser/%s", port, suffix);
+	}
 	return ok;
 }
 void fleet_stop(uint64_t i) {
 	Browser *b = &browsers[i];
 	kill(-b->pid, SIGKILL);
+	if (b->pipe >= 0)
+		close(b->pipe);
 	kill(b->pid, SIGKILL);
 	while (waitpid(-b->pid, NULL, 0) > 0) {
 	}

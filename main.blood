@@ -74,6 +74,16 @@ pub fn run() needs { Host, std.mem.Arena } {
 		}
 		if op == 1 {
 			if available == n { Host.reply(0, 429, 0); () }
+			else if state[available] == READY {
+				if Host.reply(0, 201, available) == 1 {
+					state[available] = LEASED
+					until_ms[available] = now + Host.ttl()
+				} else {
+					Host.stop(available)
+					state[available] = FREE
+					delay = 0
+				}
+			}
 			else if state[available] == FREE && Host.launch(available) != 1 { Host.reply(0, 502, 0); () }
 			else {
 				state[available] = Host.reply(0, 0, 0)
